@@ -1,0 +1,2099 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Secure Quiz System</title>
+    <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"></script>
+    <script src="https://cdn.jsdelivr.net/npm/qrcode@1.5.3/build/qrcode.min.js"></script>
+    <style>
+        .shake { animation: shake 0.5s ease-in-out; }
+        @keyframes shake {
+            0%, 100% { transform: translateX(0); }
+            25% { transform: translateX(-10px); }
+            75% { transform: translateX(10px); }
+        }
+        .pulse-red { animation: pulseRed 1s infinite; }
+        @keyframes pulseRed {
+            0%, 100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.7); }
+            50% { box-shadow: 0 0 0 10px rgba(239, 68, 68, 0); }
+        }
+        .timer-warning { animation: timerWarning 0.5s infinite; }
+        @keyframes timerWarning {
+            0%, 100% { background-color: #ef4444; }
+            50% { background-color: #f87171; }
+        }
+        .pulse-green { animation: pulseGreen 2s infinite; }
+        @keyframes pulseGreen {
+            0%, 100% { box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.7); }
+            50% { box-shadow: 0 0 0 10px rgba(34, 197, 94, 0); }
+        }
+        .waiting-dot { animation: waitingDot 1.4s infinite ease-in-out both; }
+        .waiting-dot:nth-child(1) { animation-delay: -0.32s; }
+        .waiting-dot:nth-child(2) { animation-delay: -0.16s; }
+        @keyframes waitingDot {
+            0%, 80%, 100% { transform: scale(0); }
+            40% { transform: scale(1); }
+        }
+    </style>
+</head>
+<body class="bg-gray-100 min-h-screen">
+    <div id="app"></div>
+
+    <script>
+        // ============ DATA STORE (Simulating Backend) ============
+        const DB = {
+            quizzes: JSON.parse(localStorage.getItem('quizzes') || '{}'),
+            sessions: JSON.parse(localStorage.getItem('sessions') || '{}'),
+            appeals: JSON.parse(localStorage.getItem('appeals') || '{}'),
+            
+            saveQuizzes() { localStorage.setItem('quizzes', JSON.stringify(this.quizzes)); },
+            saveSessions() { localStorage.setItem('sessions', JSON.stringify(this.sessions)); },
+            saveAppeals() { localStorage.setItem('appeals', JSON.stringify(this.appeals)); }
+        };
+
+        // ============ STATE MANAGEMENT ============
+        const State = {
+            currentScreen: 'home',
+            mode: null,
+            currentQuiz: null,
+            currentSession: null,
+            currentQuestionIndex: 0,
+            answers: {},
+            questionTimer: null,
+            timeLeft: 0,
+            isLocked: false,
+            matchingState: { selected: null, connections: [] },
+            questionOrder: [],
+            lockDurationTimer: null,
+            waitingRoomTimer: null
+        };
+
+        // ============ ANTI-CHEAT SYSTEM ============
+        const AntiCheat = {
+            isActive: false,
+            sessionId: null,
+            gracePeriod: false,
+            handlers: {},
+            
+            start(sessionId) {
+                this.sessionId = sessionId;
+                this.gracePeriod = true;
+                
+                setTimeout(() => {
+                    this.gracePeriod = false;
+                    this.isActive = true;
+                }, 1500);
+                
+                this.handlers.visibility = this.handleVisibilityChange.bind(this);
+                this.handlers.blur = this.handleBlur.bind(this);
+                this.handlers.pagehide = this.handleViolation.bind(this);
+                this.handlers.contextmenu = (e) => { if (this.isActive) e.preventDefault(); };
+                this.handlers.keydown = this.handleKeydown.bind(this);
+                
+                document.addEventListener('visibilitychange', this.handlers.visibility);
+                window.addEventListener('blur', this.handlers.blur);
+                window.addEventListener('pagehide', this.handlers.pagehide);
+                document.addEventListener('contextmenu', this.handlers.contextmenu);
+                document.addEventListener('keydown', this.handlers.keydown);
+            },
+            
+            handleVisibilityChange() {
+                if (document.hidden) {
+                    this.handleViolation();
+                }
+            },
+            
+            handleBlur() {
+                setTimeout(() => {
+                    if (document.hidden || !document.hasFocus()) {
+                        this.handleViolation();
+                    }
+                }, 100);
+            },
+            
+            handleKeydown(e) {
+                if (this.isActive) {
+                    if (e.ctrlKey || e.metaKey || e.altKey) {
+                        if (['Tab', 'w', 'W', 't', 'T', 'n', 'N'].includes(e.key)) {
+                            e.preventDefault();
+                            this.handleViolation();
+                        }
+                    }
+                }
+            },
+            
+            handleViolation() {
+                if (!this.isActive || State.isLocked || this.gracePeriod) return;
+                console.log('Security violation detected!');
+                this.lockSession();
+            },
+            
+            lockSession() {
+                if (State.isLocked) return;
+                
+                State.isLocked = true;
+                this.isActive = false;
+                
+                if (this.sessionId && DB.sessions[this.sessionId]) {
+                    DB.sessions[this.sessionId].state = 'locked';
+                    DB.sessions[this.sessionId].lockedAt = new Date().toISOString();
+                    DB.sessions[this.sessionId].lockCount = (DB.sessions[this.sessionId].lockCount || 0) + 1;
+                    DB.sessions[this.sessionId].answers = State.answers;
+                    DB.sessions[this.sessionId].lockedQuestionIndex = State.currentQuestionIndex;
+                    DB.sessions[this.sessionId].questionOrder = State.questionOrder;
+                    DB.saveSessions();
+                    
+                    const fingerprint = getDeviceFingerprint();
+                    localStorage.setItem('quiz_session_' + fingerprint, JSON.stringify(DB.sessions[this.sessionId]));
+                }
+                
+                if (State.questionTimer) {
+                    clearInterval(State.questionTimer);
+                }
+                
+                renderLockedScreen();
+            },
+            
+            stop() {
+                this.isActive = false;
+                this.gracePeriod = false;
+                
+                if (this.handlers.visibility) {
+                    document.removeEventListener('visibilitychange', this.handlers.visibility);
+                    window.removeEventListener('blur', this.handlers.blur);
+                    window.removeEventListener('pagehide', this.handlers.pagehide);
+                    document.removeEventListener('contextmenu', this.handlers.contextmenu);
+                    document.removeEventListener('keydown', this.handlers.keydown);
+                }
+            }
+        };
+
+        // ============ UTILITY FUNCTIONS ============
+        function generateId() {
+            return Math.random().toString(36).substr(2, 9).toUpperCase();
+        }
+
+        function generateQuizCode() {
+            return Math.random().toString(36).substr(2, 6).toUpperCase();
+        }
+
+        function getDeviceFingerprint() {
+            const canvas = document.createElement('canvas');
+            const ctx = canvas.getContext('2d');
+            ctx.textBaseline = 'top';
+            ctx.font = '14px Arial';
+            ctx.fillText('fingerprint', 2, 2);
+            return canvas.toDataURL().slice(-50) + navigator.userAgent.slice(0, 50);
+        }
+
+        function formatTime(seconds) {
+            const mins = Math.floor(seconds / 60);
+            const secs = seconds % 60;
+            return `${mins}:${secs.toString().padStart(2, '0')}`;
+        }
+
+        function formatDuration(ms) {
+            const seconds = Math.floor(ms / 1000);
+            const mins = Math.floor(seconds / 60);
+            const hours = Math.floor(mins / 60);
+            
+            if (hours > 0) {
+                return `${hours}h ${mins % 60}m ${seconds % 60}s`;
+            } else if (mins > 0) {
+                return `${mins}m ${seconds % 60}s`;
+            } else {
+                return `${seconds}s`;
+            }
+        }
+
+        function getLockDuration(lockedAt) {
+            if (!lockedAt) return 0;
+            return Date.now() - new Date(lockedAt).getTime();
+        }
+
+        function shuffleArray(array) {
+            const shuffled = [...array];
+            for (let i = shuffled.length - 1; i > 0; i--) {
+                const j = Math.floor(Math.random() * (i + 1));
+                [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+            }
+            return shuffled;
+        }
+
+        function calculateScore(quiz, answers, questionOrder = null) {
+            let correct = 0;
+            let total = 0;
+            
+            const questions = questionOrder ? questionOrder.map(idx => quiz.questions[idx]) : quiz.questions;
+            
+            questions.forEach(q => {
+                if (q.type === 'mcq' || q.type === 'truefalse') {
+                    total++;
+                    if (answers[q.id] === q.correctAnswer) correct++;
+                } else if (q.type === 'blank') {
+                    total++;
+                    const userAnswer = (answers[q.id] || '').toLowerCase().trim();
+                    const correctAnswer = q.correctAnswer.toLowerCase().trim();
+                    if (userAnswer === correctAnswer) correct++;
+                } else if (q.type === 'matching') {
+                    const userMatches = answers[q.id] || [];
+                    q.pairs.forEach((pair, idx) => {
+                        total++;
+                        const userMatch = userMatches.find(m => m.left === idx);
+                        if (userMatch && userMatch.right === idx) correct++;
+                    });
+                }
+            });
+            
+            return { correct, total, percentage: total > 0 ? Math.round((correct / total) * 100) : 0 };
+        }
+
+        // ============ RENDER FUNCTIONS ============
+        function render() {
+            const app = document.getElementById('app');
+            
+            switch(State.currentScreen) {
+                case 'home': renderHome(); break;
+                case 'teacher-dashboard': renderTeacherDashboard(); break;
+                case 'create-quiz': renderCreateQuiz(); break;
+                case 'view-results': renderViewResults(); break;
+                case 'student-entry': renderStudentEntry(); break;
+                case 'waiting-room': renderWaitingRoom(); break;
+                case 'quiz': renderQuiz(); break;
+                case 'locked': renderLockedScreen(); break;
+                case 'completed': renderCompletedScreen(); break;
+            }
+        }
+
+        function renderHome() {
+            document.getElementById('app').innerHTML = `
+                <div class="min-h-screen flex items-center justify-center bg-gradient-to-br from-blue-600 to-purple-700">
+                    <div class="bg-white rounded-2xl shadow-2xl p-8 max-w-md w-full mx-4">
+                        <div class="text-center mb-8">
+                            <div class="w-20 h-20 bg-gradient-to-r from-blue-500 to-purple-500 rounded-full flex items-center justify-center mx-auto mb-4">
+                                <svg class="w-10 h-10 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"/>
+                                </svg>
+                            </div>
+                            <h1 class="text-3xl font-bold text-gray-800">Secure Quiz</h1>
+                            <p class="text-gray-500 mt-2">Anti-cheat protected assessment</p>
+                        </div>
+                        
+                        <div class="space-y-4">
+                            <button onclick="goToTeacher()" class="w-full py-4 bg-gradient-to-r from-blue-500 to-blue-600 text-white rounded-xl font-semibold hover:from-blue-600 hover:to-blue-700 transition-all transform hover:scale-[1.02] shadow-lg">
+                                <span class="flex items-center justify-center gap-2">
+                                    <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 6.253v13m0-13C10.832 5.477 9.246 5 7.5 5S4.168 5.477 3 6.253v13C4.168 18.477 5.754 18 7.5 18s3.332.477 4.5 1.253m0-13C13.168 5.477 14.754 5 16.5 5c1.747 0 3.332.477 4.5 1.253v13C19.832 18.477 18.247 18 16.5 18c-1.746 0-3.332.477-4.5 1.253"/>
+                                    </svg>
+                                    Teacher Dashboard
+                                </span>
+                            </button>
+                            
+                            <button onclick="goToStudent()" class="w-full py-4 bg-gradient-to-r from-green-500 to-green-600 text-white rounded-xl font-semibold hover:from-green-600 hover:to-green-700 transition-all transform hover:scale-[1.02] shadow-lg">
+                                <span class="flex items-center justify-center gap-2">
+                                    <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z"/>
+                                    </svg>
+                                    Take a Quiz
+                                </span>
+                            </button>
+                        </div>
+                        
+                        <div class="mt-8 p-4 bg-yellow-50 rounded-xl border border-yellow-200">
+                            <div class="flex items-start gap-3">
+                                <svg class="w-5 h-5 text-yellow-600 mt-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/>
+                                </svg>
+                                <div class="text-sm text-yellow-800">
+                                    <strong>Security Notice:</strong> Switching tabs, minimizing, or leaving the quiz will lock your session. You can submit an appeal if needed.
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            `;
+        }
+
+        function renderTeacherDashboard() {
+            const quizList = Object.values(DB.quizzes);
+            const pendingAppeals = Object.values(DB.appeals).filter(a => a.status === 'pending').length;
+            
+            document.getElementById('app').innerHTML = `
+                <div class="min-h-screen bg-gray-50">
+                    <nav class="bg-white shadow-sm border-b">
+                        <div class="max-w-7xl mx-auto px-4 py-4 flex items-center justify-between">
+                            <div class="flex items-center gap-4">
+                                <button onclick="goHome()" class="text-gray-500 hover:text-gray-700">
+                                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 19l-7-7m0 0l7-7m-7 7h18"/>
+                                    </svg>
+                                </button>
+                                <h1 class="text-xl font-bold text-gray-800">Teacher Dashboard</h1>
+                            </div>
+                            <div class="flex items-center gap-3">
+                                <button onclick="viewAppeals()" class="px-4 py-2 bg-orange-100 text-orange-700 rounded-lg hover:bg-orange-200 flex items-center gap-2 relative">
+                                    <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9"/>
+                                    </svg>
+                                    Appeals
+                                    ${pendingAppeals > 0 ? `<span class="absolute -top-1 -right-1 w-5 h-5 bg-red-500 text-white text-xs rounded-full flex items-center justify-center">${pendingAppeals}</span>` : ''}
+                                </button>
+                                <button onclick="goToCreateQuiz()" class="px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 flex items-center gap-2">
+                                    <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4"/>
+                                    </svg>
+                                    Create Quiz
+                                </button>
+                            </div>
+                        </div>
+                    </nav>
+                    
+                    <div class="max-w-7xl mx-auto px-4 py-8">
+                        ${quizList.length === 0 ? `
+                            <div class="text-center py-16">
+                                <div class="w-24 h-24 bg-gray-200 rounded-full flex items-center justify-center mx-auto mb-4">
+                                    <svg class="w-12 h-12 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2"/>
+                                    </svg>
+                                </div>
+                                <h3 class="text-xl font-semibold text-gray-700 mb-2">No quizzes yet</h3>
+                                <p class="text-gray-500 mb-4">Create your first quiz to get started</p>
+                                <button onclick="goToCreateQuiz()" class="px-6 py-3 bg-blue-600 text-white rounded-lg hover:bg-blue-700">
+                                    Create Your First Quiz
+                                </button>
+                            </div>
+                        ` : `
+                            <div class="grid md:grid-cols-2 lg:grid-cols-3 gap-6">
+                                ${quizList.map(quiz => {
+                                    const sessions = Object.values(DB.sessions).filter(s => s.quizId === quiz.id);
+                                    const completed = sessions.filter(s => s.state === 'completed').length;
+                                    const locked = sessions.filter(s => s.state === 'locked').length;
+                                    const waiting = sessions.filter(s => s.state === 'waiting').length;
+                                    const active = sessions.filter(s => s.state === 'active').length;
+                                    
+                                    return `
+                                        <div class="bg-white rounded-xl shadow-sm border p-6 hover:shadow-md transition-shadow">
+                                            <div class="flex items-start justify-between mb-4">
+                                                <div>
+                                                    <div class="flex items-center gap-2">
+                                                        <h3 class="font-semibold text-lg text-gray-800">${quiz.title}</h3>
+                                                        ${quiz.isActive ? `
+                                                            <span class="px-2 py-0.5 bg-green-100 text-green-700 rounded-full text-xs font-medium">ACTIVE</span>
+                                                        ` : `
+                                                            <span class="px-2 py-0.5 bg-gray-100 text-gray-500 rounded-full text-xs font-medium">INACTIVE</span>
+                                                        `}
+                                                    </div>
+                                                    <p class="text-sm text-gray-500 mt-1">${quiz.questions.length} questions ${quiz.randomOrder ? '• Randomized' : ''} ${quiz.useWaitingRoom !== false ? '• Waiting Room' : '• Immediate Start'}</p>
+                                                </div>
+                                                <span class="px-3 py-1 bg-blue-100 text-blue-700 rounded-full text-sm font-mono">${quiz.code}</span>
+                                            </div>
+                                            
+                                            <div class="grid grid-cols-4 gap-2 mb-4">
+                                                <div class="text-center p-2 bg-yellow-50 rounded-lg">
+                                                    <div class="text-lg font-bold text-yellow-600">${waiting}</div>
+                                                    <div class="text-xs text-yellow-700">Waiting</div>
+                                                </div>
+                                                <div class="text-center p-2 bg-blue-50 rounded-lg">
+                                                    <div class="text-lg font-bold text-blue-600">${active}</div>
+                                                    <div class="text-xs text-blue-700">Active</div>
+                                                </div>
+                                                <div class="text-center p-2 bg-green-50 rounded-lg">
+                                                    <div class="text-lg font-bold text-green-600">${completed}</div>
+                                                    <div class="text-xs text-green-700">Done</div>
+                                                </div>
+                                                <div class="text-center p-2 bg-red-50 rounded-lg">
+                                                    <div class="text-lg font-bold text-red-600">${locked}</div>
+                                                    <div class="text-xs text-red-700">Locked</div>
+                                                </div>
+                                            </div>
+                                            
+                                            <div class="flex gap-2 mb-3">
+                                                ${quiz.isActive ? `
+                                                    <button onclick="toggleQuizActive('${quiz.id}')" class="flex-1 py-2 bg-red-100 text-red-700 rounded-lg hover:bg-red-200 text-sm font-medium">
+                                                        Deactivate
+                                                    </button>
+                                                ` : `
+                                                    <button onclick="toggleQuizActive('${quiz.id}')" class="flex-1 py-2 bg-green-100 text-green-700 rounded-lg hover:bg-green-200 text-sm font-medium">
+                                                        Activate
+                                                    </button>
+                                                `}
+                                                ${quiz.useWaitingRoom !== false ? (waiting > 0 ? `
+                                                    <button onclick="startQuizForAll('${quiz.id}')" class="flex-1 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 text-sm font-medium pulse-green">
+                                                        Start Quiz (${waiting})
+                                                    </button>
+                                                ` : `
+                                                    <button disabled class="flex-1 py-2 bg-gray-100 text-gray-400 rounded-lg text-sm font-medium cursor-not-allowed">
+                                                        No Students Waiting
+                                                    </button>
+                                                `) : `
+                                                    <span class="flex-1 py-2 bg-gray-50 text-gray-500 rounded-lg text-sm font-medium text-center">
+                                                        Immediate Start
+                                                    </span>
+                                                `}
+                                            </div>
+                                            
+                                            <div class="flex gap-2">
+                                                <button onclick="viewResults('${quiz.id}')" class="flex-1 py-2 bg-gray-100 text-gray-700 rounded-lg hover:bg-gray-200 text-sm font-medium">
+                                                    Results
+                                                </button>
+                                                <button onclick="showQRCode('${quiz.id}')" class="flex-1 py-2 bg-blue-100 text-blue-700 rounded-lg hover:bg-blue-200 text-sm font-medium">
+                                                    QR Code
+                                                </button>
+                                                <button onclick="deleteQuiz('${quiz.id}')" class="py-2 px-3 bg-red-100 text-red-700 rounded-lg hover:bg-red-200">
+                                                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/>
+                                                    </svg>
+                                                </button>
+                                            </div>
+                                        </div>
+                                    `;
+                                }).join('')}
+                            </div>
+                        `}
+                    </div>
+                </div>
+                
+                <!-- QR Modal -->
+                <div id="qrModal" class="hidden fixed inset-0 bg-black/50 flex items-center justify-center z-50">
+                    <div class="bg-white rounded-2xl p-8 max-w-sm w-full mx-4 text-center">
+                        <h3 class="text-xl font-bold mb-4">Quiz QR Code</h3>
+                        <div id="qrCanvas" class="flex justify-center mb-4"></div>
+                        <p class="text-gray-600 mb-2">Quiz Code:</p>
+                        <p id="qrQuizCode" class="text-2xl font-mono font-bold text-blue-600 mb-4"></p>
+                        <button onclick="closeQRModal()" class="w-full py-2 bg-gray-200 rounded-lg hover:bg-gray-300">Close</button>
+                    </div>
+                </div>
+                
+                <!-- Appeals Modal -->
+                <div id="appealsModal" class="hidden fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
+                    <div class="bg-white rounded-2xl max-w-3xl w-full max-h-[80vh] overflow-auto">
+                        <div id="appealsContent"></div>
+                    </div>
+                </div>
+            `;
+        }
+
+        function toggleQuizActive(quizId) {
+            const quiz = DB.quizzes[quizId];
+            if (quiz) {
+                quiz.isActive = !quiz.isActive;
+                DB.saveQuizzes();
+                render();
+            }
+        }
+
+        function startQuizForAll(quizId) {
+            const quiz = DB.quizzes[quizId];
+            if (!quiz) return;
+            
+            quiz.startedAt = new Date().toISOString();
+            DB.saveQuizzes();
+            
+            // Update all waiting sessions to active
+            Object.values(DB.sessions).forEach(session => {
+                if (session.quizId === quizId && session.state === 'waiting') {
+                    session.state = 'active';
+                    session.quizStartedAt = new Date().toISOString();
+                    
+                    const fingerprint = session.fingerprint;
+                    localStorage.setItem('quiz_session_' + fingerprint, JSON.stringify(session));
+                }
+            });
+            DB.saveSessions();
+            
+            alert('Quiz started! All waiting students can now begin.');
+            render();
+        }
+
+        function viewAppeals() {
+            const appeals = Object.values(DB.appeals).sort((a, b) => new Date(b.submittedAt) - new Date(a.submittedAt));
+            const content = document.getElementById('appealsContent');
+            
+            content.innerHTML = `
+                <div class="p-6">
+                    <div class="flex items-center justify-between mb-6">
+                        <h3 class="text-xl font-bold">Student Appeals</h3>
+                        <button onclick="document.getElementById('appealsModal').classList.add('hidden')" class="p-2 hover:bg-gray-100 rounded-lg">
+                            <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/>
+                            </svg>
+                        </button>
+                    </div>
+                    
+                    ${appeals.length === 0 ? `
+                        <div class="text-center py-8 text-gray-500">
+                            No appeals submitted yet
+                        </div>
+                    ` : `
+                        <div class="space-y-4">
+                            ${appeals.map(appeal => {
+                                const session = DB.sessions[appeal.sessionId];
+                                const quiz = session ? DB.quizzes[session.quizId] : null;
+                                const lockDuration = session ? getLockDuration(session.lockedAt) : 0;
+                                
+                                const statusColors = {
+                                    pending: 'bg-yellow-100 text-yellow-700',
+                                    approved: 'bg-green-100 text-green-700',
+                                    rejected: 'bg-red-100 text-red-700'
+                                };
+                                
+                                return `
+                                    <div class="border rounded-xl p-4 ${appeal.status === 'pending' ? 'border-yellow-300 bg-yellow-50' : ''}">
+                                        <div class="flex items-start justify-between mb-3">
+                                            <div>
+                                                <h4 class="font-semibold text-gray-800">${session?.studentName || 'Unknown'}</h4>
+                                                <p class="text-sm text-gray-500">Quiz: ${quiz?.title || 'Unknown'} • ID: ${session?.studentId || 'N/A'}</p>
+                                                <p class="text-xs text-gray-400">Lock #${session?.lockCount || 1}</p>
+                                            </div>
+                                            <span class="px-2 py-1 rounded-full text-xs font-medium ${statusColors[appeal.status]}">
+                                                ${appeal.status.toUpperCase()}
+                                            </span>
+                                        </div>
+                                        
+                                        <div class="bg-white rounded-lg p-3 mb-3 border">
+                                            <p class="text-sm text-gray-600"><strong>Reason:</strong></p>
+                                            <p class="text-gray-800">${appeal.reason}</p>
+                                        </div>
+                                        
+                                        <div class="flex items-center gap-4 text-sm text-gray-500 mb-3">
+                                            <span>🕐 Locked for: <strong class="text-red-600">${formatDuration(lockDuration)}</strong></span>
+                                            <span>📝 Submitted: ${new Date(appeal.submittedAt).toLocaleString()}</span>
+                                        </div>
+                                        
+                                        ${appeal.status === 'pending' ? `
+                                            <div class="flex gap-2">
+                                                <button onclick="approveAppeal('${appeal.id}')" class="flex-1 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700 font-medium">
+                                                    ✓ Approve & Allow Resume
+                                                </button>
+                                                <button onclick="rejectAppeal('${appeal.id}')" class="flex-1 py-2 bg-red-600 text-white rounded-lg hover:bg-red-700 font-medium">
+                                                    ✗ Reject
+                                                </button>
+                                            </div>
+                                        ` : `
+                                            <p class="text-sm text-gray-500">
+                                                ${appeal.status === 'approved' ? '✓ Student was allowed to resume' : '✗ Appeal was rejected'}
+                                                ${appeal.reviewedAt ? ` on ${new Date(appeal.reviewedAt).toLocaleString()}` : ''}
+                                            </p>
+                                        `}
+                                    </div>
+                                `;
+                            }).join('')}
+                        </div>
+                    `}
+                </div>
+            `;
+            
+            document.getElementById('appealsModal').classList.remove('hidden');
+        }
+
+        function approveAppeal(appealId) {
+            const appeal = DB.appeals[appealId];
+            if (!appeal) return;
+            
+            appeal.status = 'approved';
+            appeal.reviewedAt = new Date().toISOString();
+            DB.saveAppeals();
+            
+            const session = DB.sessions[appeal.sessionId];
+            if (session) {
+                session.state = 'resumed';
+                session.appealApproved = true;
+                session.currentAppealId = appealId;
+                session.resumedAt = new Date().toISOString();
+                DB.saveSessions();
+                
+                const fingerprint = session.fingerprint;
+                localStorage.setItem('quiz_session_' + fingerprint, JSON.stringify(session));
+            }
+            
+            viewAppeals();
+        }
+
+        function rejectAppeal(appealId) {
+            const appeal = DB.appeals[appealId];
+            if (!appeal) return;
+            
+            appeal.status = 'rejected';
+            appeal.reviewedAt = new Date().toISOString();
+            DB.saveAppeals();
+            
+            viewAppeals();
+        }
+
+        function renderCreateQuiz() {
+            document.getElementById('app').innerHTML = `
+                <div class="min-h-screen bg-gray-50">
+                    <nav class="bg-white shadow-sm border-b sticky top-0 z-10">
+                        <div class="max-w-4xl mx-auto px-4 py-4 flex items-center justify-between">
+                            <div class="flex items-center gap-4">
+                                <button onclick="goToTeacher()" class="text-gray-500 hover:text-gray-700">
+                                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 19l-7-7m0 0l7-7m-7 7h18"/>
+                                    </svg>
+                                </button>
+                                <h1 class="text-xl font-bold text-gray-800">Create Quiz</h1>
+                            </div>
+                            <button onclick="saveQuiz()" class="px-6 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700 font-medium">
+                                Save Quiz
+                            </button>
+                        </div>
+                    </nav>
+                    
+                    <div class="max-w-4xl mx-auto px-4 py-8">
+                        <div class="bg-white rounded-xl shadow-sm border p-6 mb-6">
+                            <h2 class="text-lg font-semibold mb-4">Quiz Details</h2>
+                            <div class="grid md:grid-cols-2 gap-4 mb-4">
+                                <div>
+                                    <label class="block text-sm font-medium text-gray-700 mb-1">Quiz Title</label>
+                                    <input type="text" id="quizTitle" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500" placeholder="Enter quiz title">
+                                </div>
+                                <div>
+                                    <label class="block text-sm font-medium text-gray-700 mb-1">Description (Optional)</label>
+                                    <input type="text" id="quizDescription" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500" placeholder="Brief description">
+                                </div>
+                            </div>
+                            
+                            <div class="flex items-center gap-3 p-4 bg-purple-50 rounded-xl border border-purple-200 mb-3">
+                                <input type="checkbox" id="randomOrder" class="w-5 h-5 text-purple-600 rounded focus:ring-purple-500">
+                                <div>
+                                    <label for="randomOrder" class="font-medium text-purple-800 cursor-pointer">Randomize Question Order</label>
+                                    <p class="text-sm text-purple-600">Each student will see questions in a different random order</p>
+                                </div>
+                            </div>
+                            
+                            <div class="flex items-center gap-3 p-4 bg-yellow-50 rounded-xl border border-yellow-200">
+                                <input type="checkbox" id="useWaitingRoom" class="w-5 h-5 text-yellow-600 rounded focus:ring-yellow-500" checked>
+                                <div>
+                                    <label for="useWaitingRoom" class="font-medium text-yellow-800 cursor-pointer">Use Waiting Room</label>
+                                    <p class="text-sm text-yellow-600">Students wait until you start the quiz for everyone. Uncheck to let students start immediately.</p>
+                                </div>
+                            </div>
+                        </div>
+                        
+                        <div id="questionsContainer"></div>
+                        
+                        <div class="bg-white rounded-xl shadow-sm border p-6">
+                            <h3 class="text-lg font-semibold mb-4">Add Question</h3>
+                            <div class="grid grid-cols-2 md:grid-cols-5 gap-3">
+                                <button onclick="addQuestion('mcq')" class="p-4 border-2 border-dashed rounded-xl hover:border-blue-500 hover:bg-blue-50 transition-colors text-center">
+                                    <svg class="w-8 h-8 mx-auto mb-2 text-blue-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"/>
+                                    </svg>
+                                    <span class="text-sm font-medium">Multiple Choice</span>
+                                </button>
+                                <button onclick="addQuestion('truefalse')" class="p-4 border-2 border-dashed rounded-xl hover:border-green-500 hover:bg-green-50 transition-colors text-center">
+                                    <svg class="w-8 h-8 mx-auto mb-2 text-green-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"/>
+                                    </svg>
+                                    <span class="text-sm font-medium">True/False</span>
+                                </button>
+                                <button onclick="addQuestion('blank')" class="p-4 border-2 border-dashed rounded-xl hover:border-purple-500 hover:bg-purple-50 transition-colors text-center">
+                                    <svg class="w-8 h-8 mx-auto mb-2 text-purple-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h8m-8 6h16"/>
+                                    </svg>
+                                    <span class="text-sm font-medium">Fill Blank</span>
+                                </button>
+                                <button onclick="addQuestion('short')" class="p-4 border-2 border-dashed rounded-xl hover:border-orange-500 hover:bg-orange-50 transition-colors text-center">
+                                    <svg class="w-8 h-8 mx-auto mb-2 text-orange-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"/>
+                                    </svg>
+                                    <span class="text-sm font-medium">Short Answer</span>
+                                </button>
+                                <button onclick="addQuestion('matching')" class="p-4 border-2 border-dashed rounded-xl hover:border-pink-500 hover:bg-pink-50 transition-colors text-center">
+                                    <svg class="w-8 h-8 mx-auto mb-2 text-pink-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4"/>
+                                    </svg>
+                                    <span class="text-sm font-medium">Matching</span>
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            `;
+            renderQuestions();
+        }
+
+        const quizQuestions = [];
+
+        function addQuestion(type) {
+            const question = {
+                id: generateId(),
+                type: type,
+                text: '',
+                timeLimit: 60,
+                options: type === 'mcq' ? ['', '', '', ''] : [],
+                correctAnswer: type === 'truefalse' ? 'true' : '',
+                pairs: type === 'matching' ? [{ left: '', right: '' }, { left: '', right: '' }] : []
+            };
+            quizQuestions.push(question);
+            renderQuestions();
+        }
+
+        function renderQuestions() {
+            const container = document.getElementById('questionsContainer');
+            if (!container) return;
+            
+            container.innerHTML = quizQuestions.map((q, idx) => {
+                const typeColors = {
+                    mcq: 'blue', truefalse: 'green', blank: 'purple', short: 'orange', matching: 'pink'
+                };
+                const typeLabels = {
+                    mcq: 'Multiple Choice', truefalse: 'True/False', blank: 'Fill in the Blank', short: 'Short Answer', matching: 'Matching'
+                };
+                const color = typeColors[q.type];
+                
+                return `
+                    <div class="bg-white rounded-xl shadow-sm border p-6 mb-4">
+                        <div class="flex items-center justify-between mb-4">
+                            <div class="flex items-center gap-3">
+                                <span class="w-8 h-8 bg-gray-200 rounded-full flex items-center justify-center text-sm font-bold">${idx + 1}</span>
+                                <span class="px-3 py-1 bg-${color}-100 text-${color}-700 rounded-full text-sm">${typeLabels[q.type]}</span>
+                                <span class="text-xs text-gray-500 font-mono bg-gray-100 px-2 py-1 rounded">ID: ${q.id}</span>
+                            </div>
+                            <div class="flex items-center gap-2">
+                                <div class="flex items-center gap-2 bg-gray-100 rounded-lg px-3 py-1">
+                                    <svg class="w-4 h-4 text-gray-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"/>
+                                    </svg>
+                                    <input type="number" value="${q.timeLimit}" onchange="updateQuestionTime(${idx}, this.value)" class="w-16 bg-transparent text-sm text-center focus:outline-none" min="10" max="600">
+                                    <span class="text-xs text-gray-500">sec</span>
+                                </div>
+                                <button onclick="removeQuestion(${idx})" class="p-2 text-red-500 hover:bg-red-50 rounded-lg">
+                                    <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/>
+                                    </svg>
+                                </button>
+                            </div>
+                        </div>
+                        
+                        <div class="mb-4">
+                            <input type="text" value="${q.text}" onchange="updateQuestionText(${idx}, this.value)" 
+                                class="w-full px-4 py-3 border rounded-lg focus:ring-2 focus:ring-${color}-500 focus:border-${color}-500 text-lg"
+                                placeholder="Enter your question...">
+                        </div>
+                        
+                        ${renderQuestionOptions(q, idx)}
+                    </div>
+                `;
+            }).join('');
+        }
+
+        function renderQuestionOptions(q, idx) {
+            switch(q.type) {
+                case 'mcq':
+                    return `
+                        <div class="space-y-2">
+                            ${q.options.map((opt, optIdx) => `
+                                <div class="flex items-center gap-2">
+                                    <input type="radio" name="correct_${idx}" ${q.correctAnswer === optIdx.toString() ? 'checked' : ''} 
+                                        onchange="setCorrectAnswer(${idx}, '${optIdx}')" class="w-4 h-4 text-blue-600">
+                                    <input type="text" value="${opt}" onchange="updateOption(${idx}, ${optIdx}, this.value)"
+                                        class="flex-1 px-3 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500"
+                                        placeholder="Option ${optIdx + 1}">
+                                </div>
+                            `).join('')}
+                            <button onclick="addOption(${idx})" class="text-sm text-blue-600 hover:underline mt-2">+ Add Option</button>
+                        </div>
+                    `;
+                case 'truefalse':
+                    return `
+                        <div class="flex gap-4">
+                            <label class="flex items-center gap-2 px-4 py-2 border rounded-lg cursor-pointer hover:bg-green-50 ${q.correctAnswer === 'true' ? 'bg-green-50 border-green-500' : ''}">
+                                <input type="radio" name="tf_${idx}" value="true" ${q.correctAnswer === 'true' ? 'checked' : ''} onchange="setCorrectAnswer(${idx}, 'true')" class="w-4 h-4 text-green-600">
+                                <span class="font-medium">True</span>
+                            </label>
+                            <label class="flex items-center gap-2 px-4 py-2 border rounded-lg cursor-pointer hover:bg-red-50 ${q.correctAnswer === 'false' ? 'bg-red-50 border-red-500' : ''}">
+                                <input type="radio" name="tf_${idx}" value="false" ${q.correctAnswer === 'false' ? 'checked' : ''} onchange="setCorrectAnswer(${idx}, 'false')" class="w-4 h-4 text-red-600">
+                                <span class="font-medium">False</span>
+                            </label>
+                        </div>
+                    `;
+                case 'blank':
+                    return `
+                        <div class="bg-purple-50 rounded-lg p-4">
+                            <p class="text-sm text-purple-700 mb-2">Use ___ in your question to indicate the blank. Enter the correct answer below:</p>
+                            <input type="text" value="${q.correctAnswer}" onchange="setCorrectAnswer(${idx}, this.value)"
+                                class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-purple-500"
+                                placeholder="Correct answer for the blank">
+                        </div>
+                    `;
+                case 'short':
+                    return `
+                        <div class="bg-orange-50 rounded-lg p-4">
+                            <p class="text-sm text-orange-700">Short answer questions require manual grading by the teacher.</p>
+                        </div>
+                    `;
+                case 'matching':
+                    return `
+                        <div class="space-y-2">
+                            ${q.pairs.map((pair, pairIdx) => `
+                                <div class="flex items-center gap-2">
+                                    <input type="text" value="${pair.left}" onchange="updatePair(${idx}, ${pairIdx}, 'left', this.value)"
+                                        class="flex-1 px-3 py-2 border rounded-lg focus:ring-2 focus:ring-pink-500"
+                                        placeholder="Left item ${pairIdx + 1}">
+                                    <svg class="w-6 h-6 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 8l4 4m0 0l-4 4m4-4H3"/>
+                                    </svg>
+                                    <input type="text" value="${pair.right}" onchange="updatePair(${idx}, ${pairIdx}, 'right', this.value)"
+                                        class="flex-1 px-3 py-2 border rounded-lg focus:ring-2 focus:ring-pink-500"
+                                        placeholder="Right item ${pairIdx + 1}">
+                                    <button onclick="removePair(${idx}, ${pairIdx})" class="p-2 text-red-500 hover:bg-red-50 rounded">
+                                        <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/>
+                                        </svg>
+                                    </button>
+                                </div>
+                            `).join('')}
+                            <button onclick="addPair(${idx})" class="text-sm text-pink-600 hover:underline mt-2">+ Add Pair</button>
+                        </div>
+                    `;
+            }
+        }
+
+        function updateQuestionText(idx, value) { quizQuestions[idx].text = value; }
+        function updateQuestionTime(idx, value) { quizQuestions[idx].timeLimit = parseInt(value) || 60; }
+        function setCorrectAnswer(idx, value) { quizQuestions[idx].correctAnswer = value; renderQuestions(); }
+        function updateOption(idx, optIdx, value) { quizQuestions[idx].options[optIdx] = value; }
+        function addOption(idx) { quizQuestions[idx].options.push(''); renderQuestions(); }
+        function updatePair(idx, pairIdx, side, value) { quizQuestions[idx].pairs[pairIdx][side] = value; }
+        function addPair(idx) { quizQuestions[idx].pairs.push({ left: '', right: '' }); renderQuestions(); }
+        function removePair(idx, pairIdx) { quizQuestions[idx].pairs.splice(pairIdx, 1); renderQuestions(); }
+        function removeQuestion(idx) { quizQuestions.splice(idx, 1); renderQuestions(); }
+
+        function saveQuiz() {
+            const title = document.getElementById('quizTitle').value.trim();
+            const description = document.getElementById('quizDescription').value.trim();
+            const randomOrder = document.getElementById('randomOrder').checked;
+            const useWaitingRoom = document.getElementById('useWaitingRoom').checked;
+            
+            if (!title) {
+                alert('Please enter a quiz title');
+                return;
+            }
+            if (quizQuestions.length === 0) {
+                alert('Please add at least one question');
+                return;
+            }
+            
+            const questionsCopy = JSON.parse(JSON.stringify(quizQuestions));
+            
+            const quiz = {
+                id: generateId(),
+                code: generateQuizCode(),
+                title,
+                description,
+                randomOrder,
+                useWaitingRoom,
+                isActive: false,
+                questions: questionsCopy,
+                createdAt: new Date().toISOString()
+            };
+            
+            DB.quizzes[quiz.id] = quiz;
+            DB.saveQuizzes();
+            
+            quizQuestions.length = 0;
+            goToTeacher();
+        }
+
+        function renderViewResults() {
+            const quiz = DB.quizzes[State.currentQuiz];
+            const sessions = Object.values(DB.sessions).filter(s => s.quizId === quiz.id);
+            
+            document.getElementById('app').innerHTML = `
+                <div class="min-h-screen bg-gray-50">
+                    <nav class="bg-white shadow-sm border-b">
+                        <div class="max-w-7xl mx-auto px-4 py-4 flex items-center justify-between">
+                            <div class="flex items-center gap-4">
+                                <button onclick="goToTeacher()" class="text-gray-500 hover:text-gray-700">
+                                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 19l-7-7m0 0l7-7m-7 7h18"/>
+                                    </svg>
+                                </button>
+                                <div>
+                                    <h1 class="text-xl font-bold text-gray-800">${quiz.title}</h1>
+                                    <p class="text-sm text-gray-500">Quiz Results ${quiz.randomOrder ? '• Questions Randomized' : ''}</p>
+                                </div>
+                            </div>
+                            <button onclick="exportCSV('${quiz.id}')" class="px-4 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700 flex items-center gap-2">
+                                <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"/>
+                                </svg>
+                                Export CSV
+                            </button>
+                        </div>
+                    </nav>
+                    
+                    <div class="max-w-7xl mx-auto px-4 py-8">
+                        ${sessions.length === 0 ? `
+                            <div class="text-center py-16 bg-white rounded-xl">
+                                <p class="text-gray-500">No submissions yet</p>
+                            </div>
+                        ` : `
+                            <div class="bg-white rounded-xl shadow-sm border overflow-hidden">
+                                <table class="w-full">
+                                    <thead class="bg-gray-50">
+                                        <tr>
+                                            <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase">Student</th>
+                                            <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase">ID</th>
+                                            <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase">Status</th>
+                                            <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase">Lock Duration</th>
+                                            <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase">Score</th>
+                                            <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase">Submitted</th>
+                                            <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase">Actions</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody class="divide-y" id="resultsTableBody">
+                                        ${sessions.map(session => renderSessionRow(quiz, session)).join('')}
+                                    </tbody>
+                                </table>
+                            </div>
+                        `}
+                    </div>
+                </div>
+                
+                <!-- Answers Modal -->
+                <div id="answersModal" class="hidden fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
+                    <div class="bg-white rounded-2xl max-w-2xl w-full max-h-[80vh] overflow-auto">
+                        <div id="answersContent"></div>
+                    </div>
+                </div>
+            `;
+            
+            if (State.lockDurationTimer) clearInterval(State.lockDurationTimer);
+            State.lockDurationTimer = setInterval(() => {
+                const tbody = document.getElementById('resultsTableBody');
+                if (tbody) {
+                    const sessions = Object.values(DB.sessions).filter(s => s.quizId === quiz.id);
+                    tbody.innerHTML = sessions.map(session => renderSessionRow(quiz, session)).join('');
+                }
+            }, 1000);
+        }
+
+        function renderSessionRow(quiz, session) {
+            const score = calculateScore(quiz, session.answers || {});
+            const statusColors = {
+                waiting: 'bg-yellow-100 text-yellow-700',
+                active: 'bg-blue-100 text-blue-700',
+                completed: 'bg-green-100 text-green-700',
+                locked: 'bg-red-100 text-red-700',
+                resumed: 'bg-purple-100 text-purple-700'
+            };
+            
+            const lockDuration = session.state === 'locked' ? getLockDuration(session.lockedAt) : 0;
+            const pendingAppeal = Object.values(DB.appeals).find(a => a.sessionId === session.id && a.status === 'pending');
+            
+            return `
+                <tr class="hover:bg-gray-50">
+                    <td class="px-6 py-4 font-medium">${session.studentName}</td>
+                    <td class="px-6 py-4 text-gray-500">${session.studentId || '-'}</td>
+                    <td class="px-6 py-4">
+                        <span class="px-2 py-1 rounded-full text-xs font-medium ${statusColors[session.state] || statusColors.active}">
+                            ${session.state.toUpperCase()}
+                        </span>
+                        ${pendingAppeal ? `<span class="ml-1 px-2 py-1 rounded-full text-xs font-medium bg-orange-100 text-orange-700">APPEAL PENDING</span>` : ''}
+                        ${session.lockCount > 1 ? `<span class="ml-1 text-xs text-gray-500">(${session.lockCount}x locked)</span>` : ''}
+                    </td>
+                    <td class="px-6 py-4">
+                        ${session.state === 'locked' ? `
+                            <span class="font-mono text-red-600 font-semibold">${formatDuration(lockDuration)}</span>
+                        ` : '-'}
+                    </td>
+                    <td class="px-6 py-4">
+                        <span class="font-semibold ${score.percentage >= 70 ? 'text-green-600' : score.percentage >= 50 ? 'text-yellow-600' : 'text-red-600'}">
+                            ${score.correct}/${score.total} (${score.percentage}%)
+                        </span>
+                    </td>
+                    <td class="px-6 py-4 text-sm text-gray-500">
+                        ${session.submitTime ? new Date(session.submitTime).toLocaleString() : '-'}
+                    </td>
+                    <td class="px-6 py-4">
+                        <button onclick="viewAnswers('${session.id}')" class="text-blue-600 hover:underline text-sm">
+                            View Answers
+                        </button>
+                    </td>
+                </tr>
+            `;
+        }
+
+        function renderStudentEntry() {
+            const fingerprint = getDeviceFingerprint();
+            const existingSessionData = localStorage.getItem('quiz_session_' + fingerprint);
+            
+            if (existingSessionData) {
+                const session = JSON.parse(existingSessionData);
+                const quiz = DB.quizzes[session.quizId];
+                
+                // Refresh session from DB
+                const dbSession = DB.sessions[session.id];
+                if (dbSession) {
+                    Object.assign(session, dbSession);
+                    localStorage.setItem('quiz_session_' + fingerprint, JSON.stringify(session));
+                }
+                
+                if (session.state === 'waiting') {
+                    State.currentSession = session;
+                    State.currentQuiz = quiz;
+                    renderWaitingRoom();
+                    return;
+                }
+                
+                if (session.state === 'resumed' || session.appealApproved) {
+                    if (quiz) {
+                        State.currentQuiz = quiz;
+                        State.currentSession = session;
+                        State.currentQuestionIndex = session.lockedQuestionIndex || 0;
+                        State.answers = session.answers || {};
+                        State.questionOrder = session.questionOrder || quiz.questions.map((_, i) => i);
+                        State.isLocked = false;
+                        
+                        session.state = 'active';
+                        session.appealApproved = false;
+                        DB.sessions[session.id] = session;
+                        DB.saveSessions();
+                        localStorage.setItem('quiz_session_' + fingerprint, JSON.stringify(session));
+                        
+                        AntiCheat.start(session.id);
+                        State.currentScreen = 'quiz';
+                        renderQuiz();
+                        return;
+                    }
+                }
+                
+                if (session.state === 'active') {
+                    if (quiz) {
+                        State.currentQuiz = quiz;
+                        State.currentSession = session;
+                        State.currentQuestionIndex = session.currentQuestion || 0;
+                        State.answers = session.answers || {};
+                        State.questionOrder = session.questionOrder || quiz.questions.map((_, i) => i);
+                        State.isLocked = false;
+                        
+                        AntiCheat.start(session.id);
+                        State.currentScreen = 'quiz';
+                        renderQuiz();
+                        return;
+                    }
+                }
+                
+                if (session.state === 'locked') {
+                    State.currentSession = session;
+                    State.currentQuiz = quiz;
+                    renderLockedScreen();
+                    return;
+                }
+                
+                if (session.state === 'completed') {
+                    State.currentSession = session;
+                    State.currentQuiz = quiz;
+                    State.answers = session.answers || {};
+                    renderCompletedScreen();
+                    return;
+                }
+            }
+            
+            document.getElementById('app').innerHTML = `
+                <div class="min-h-screen flex items-center justify-center bg-gradient-to-br from-green-600 to-teal-700 p-4">
+                    <div class="bg-white rounded-2xl shadow-2xl p-8 max-w-md w-full">
+                        <div class="text-center mb-8">
+                            <div class="w-16 h-16 bg-gradient-to-r from-green-500 to-teal-500 rounded-full flex items-center justify-center mx-auto mb-4">
+                                <svg class="w-8 h-8 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z"/>
+                                </svg>
+                            </div>
+                            <h1 class="text-2xl font-bold text-gray-800">Join Quiz</h1>
+                            <p class="text-gray-500 mt-1">Enter your details to start</p>
+                        </div>
+                        
+                        <form onsubmit="joinWaitingRoom(event)" class="space-y-4">
+                            <div>
+                                <label class="block text-sm font-medium text-gray-700 mb-1">Quiz Code *</label>
+                                <input type="text" id="quizCode" required maxlength="6"
+                                    class="w-full px-4 py-3 border-2 rounded-xl focus:ring-2 focus:ring-green-500 focus:border-green-500 text-center font-mono text-xl uppercase tracking-widest"
+                                    placeholder="ABC123">
+                            </div>
+                            
+                            <div>
+                                <label class="block text-sm font-medium text-gray-700 mb-1">Your Name *</label>
+                                <input type="text" id="studentName" required
+                                    class="w-full px-4 py-3 border-2 rounded-xl focus:ring-2 focus:ring-green-500 focus:border-green-500"
+                                    placeholder="Enter your full name">
+                            </div>
+                            
+                            <div>
+                                <label class="block text-sm font-medium text-gray-700 mb-1">Student ID (Optional)</label>
+                                <input type="text" id="studentId"
+                                    class="w-full px-4 py-3 border-2 rounded-xl focus:ring-2 focus:ring-green-500 focus:border-green-500"
+                                    placeholder="Enter your student ID">
+                            </div>
+                            
+                            <div class="bg-red-50 border border-red-200 rounded-xl p-4 mt-6">
+                                <div class="flex items-start gap-3">
+                                    <svg class="w-6 h-6 text-red-500 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/>
+                                    </svg>
+                                    <div class="text-sm text-red-700">
+                                        <strong class="block mb-1">⚠️ Important:</strong>
+                                        <ul class="list-disc list-inside space-y-1">
+                                            <li>DO NOT switch tabs or apps during quiz</li>
+                                            <li>DO NOT minimize the browser window</li>
+                                            <li>Violations will lock your session</li>
+                                        </ul>
+                                    </div>
+                                </div>
+                            </div>
+                            
+                            <button type="submit" class="w-full py-4 bg-gradient-to-r from-green-500 to-teal-500 text-white rounded-xl font-semibold hover:from-green-600 hover:to-teal-600 transition-all transform hover:scale-[1.02] shadow-lg mt-6">
+                                Join Quiz
+                            </button>
+                        </form>
+                        
+                        <button onclick="goHome()" class="w-full mt-4 py-2 text-gray-500 hover:text-gray-700 text-sm">
+                            ← Back to Home
+                        </button>
+                    </div>
+                </div>
+            `;
+        }
+
+        function joinWaitingRoom(e) {
+            e.preventDefault();
+            
+            const code = document.getElementById('quizCode').value.trim().toUpperCase();
+            const name = document.getElementById('studentName').value.trim();
+            const studentId = document.getElementById('studentId').value.trim();
+            
+            if (!code || !name) {
+                alert('Please enter quiz code and your name.');
+                return;
+            }
+            
+            const quiz = Object.values(DB.quizzes).find(q => q.code === code);
+            if (!quiz) {
+                alert('Invalid quiz code. Please check and try again.');
+                return;
+            }
+            
+            if (!quiz.isActive) {
+                alert('This quiz is not currently active. Please wait for the teacher to activate it.');
+                return;
+            }
+            
+            if (!quiz.questions || quiz.questions.length === 0) {
+                alert('This quiz has no questions.');
+                return;
+            }
+            
+            const fingerprint = getDeviceFingerprint();
+            const existingSession = Object.values(DB.sessions).find(
+                s => s.quizId === quiz.id && s.fingerprint === fingerprint
+            );
+            
+            if (existingSession) {
+                if (existingSession.state === 'locked') {
+                    State.currentSession = existingSession;
+                    State.currentQuiz = quiz;
+                    renderLockedScreen();
+                    return;
+                } else if (existingSession.state === 'completed') {
+                    State.currentSession = existingSession;
+                    State.currentQuiz = quiz;
+                    State.answers = existingSession.answers || {};
+                    renderCompletedScreen();
+                    return;
+                } else if (existingSession.state === 'waiting') {
+                    State.currentSession = existingSession;
+                    State.currentQuiz = quiz;
+                    renderWaitingRoom();
+                    return;
+                }
+            }
+            
+            const questionOrder = quiz.randomOrder 
+                ? shuffleArray(quiz.questions.map((_, i) => i))
+                : quiz.questions.map((_, i) => i);
+            
+            // Determine initial state based on waiting room setting
+            const initialState = quiz.useWaitingRoom !== false ? 'waiting' : 'active';
+            
+            const session = {
+                id: generateId(),
+                quizId: quiz.id,
+                studentName: name,
+                studentId: studentId,
+                fingerprint: fingerprint,
+                state: initialState,
+                joinedAt: new Date().toISOString(),
+                answers: {},
+                currentQuestion: 0,
+                questionOrder: questionOrder
+            };
+            
+            DB.sessions[session.id] = session;
+            DB.saveSessions();
+            
+            localStorage.setItem('quiz_session_' + fingerprint, JSON.stringify(session));
+            
+            State.currentQuiz = quiz;
+            State.currentSession = session;
+            State.questionOrder = questionOrder;
+            State.answers = {};
+            State.currentQuestionIndex = 0;
+            State.isLocked = false;
+            State.matchingState = { selected: null, connections: [] };
+            
+            // If no waiting room, start quiz immediately
+            if (initialState === 'active') {
+                setTimeout(() => {
+                    AntiCheat.start(session.id);
+                }, 500);
+                State.currentScreen = 'quiz';
+                renderQuiz();
+            } else {
+                renderWaitingRoom();
+            }
+        }
+
+        function renderWaitingRoom() {
+            const quiz = State.currentQuiz;
+            const session = State.currentSession;
+            
+            if (!quiz || !session) {
+                goHome();
+                return;
+            }
+            
+            const waitingStudents = Object.values(DB.sessions).filter(s => s.quizId === quiz.id && s.state === 'waiting');
+            
+            document.getElementById('app').innerHTML = `
+                <div class="min-h-screen flex items-center justify-center bg-gradient-to-br from-yellow-500 to-orange-600 p-4">
+                    <div class="bg-white rounded-2xl shadow-2xl p-8 max-w-md w-full text-center">
+                        <div class="w-20 h-20 bg-yellow-100 rounded-full flex items-center justify-center mx-auto mb-6">
+                            <div class="flex gap-1">
+                                <div class="w-3 h-3 bg-yellow-500 rounded-full waiting-dot"></div>
+                                <div class="w-3 h-3 bg-yellow-500 rounded-full waiting-dot"></div>
+                                <div class="w-3 h-3 bg-yellow-500 rounded-full waiting-dot"></div>
+                            </div>
+                        </div>
+                        
+                        <h1 class="text-2xl font-bold text-gray-800 mb-2">Waiting Room</h1>
+                        <p class="text-gray-500 mb-6">Quiz: <strong>${quiz.title}</strong></p>
+                        
+                        <div class="bg-yellow-50 rounded-xl p-4 mb-6">
+                            <p class="text-yellow-800 font-medium">Hi ${session.studentName}!</p>
+                            <p class="text-yellow-700 text-sm mt-1">Please wait for the teacher to start the quiz.</p>
+                        </div>
+                        
+                        <div class="bg-gray-50 rounded-xl p-4 mb-6">
+                            <p class="text-sm text-gray-500 mb-2">Students in waiting room:</p>
+                            <p class="text-3xl font-bold text-gray-800">${waitingStudents.length}</p>
+                        </div>
+                        
+                        <div class="bg-red-50 border border-red-200 rounded-xl p-4 text-left">
+                            <div class="flex items-start gap-3">
+                                <svg class="w-5 h-5 text-red-500 flex-shrink-0 mt-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/>
+                                </svg>
+                                <div class="text-sm text-red-700">
+                                    <strong class="block mb-1">⚠️ Important - When quiz starts:</strong>
+                                    <ul class="list-disc list-inside space-y-1">
+                                        <li>DO NOT switch tabs or apps</li>
+                                        <li>DO NOT minimize the window</li>
+                                        <li>Violations will lock your session</li>
+                                    </ul>
+                                </div>
+                            </div>
+                        </div>
+                        
+                        <button onclick="goHome()" class="mt-6 text-gray-500 hover:text-gray-700 text-sm">
+                            ← Leave Waiting Room
+                        </button>
+                    </div>
+                </div>
+            `;
+            
+            // Poll for quiz start
+            if (State.waitingRoomTimer) clearInterval(State.waitingRoomTimer);
+            State.waitingRoomTimer = setInterval(() => {
+                // Refresh session from DB
+                const dbSession = DB.sessions[session.id];
+                if (dbSession && dbSession.state === 'active') {
+                    clearInterval(State.waitingRoomTimer);
+                    
+                    State.currentSession = dbSession;
+                    State.questionOrder = dbSession.questionOrder || quiz.questions.map((_, i) => i);
+                    State.answers = {};
+                    State.currentQuestionIndex = 0;
+                    State.isLocked = false;
+                    State.matchingState = { selected: null, connections: [] };
+                    
+                    const fingerprint = getDeviceFingerprint();
+                    localStorage.setItem('quiz_session_' + fingerprint, JSON.stringify(dbSession));
+                    
+                    setTimeout(() => {
+                        AntiCheat.start(dbSession.id);
+                    }, 500);
+                    
+                    State.currentScreen = 'quiz';
+                    renderQuiz();
+                }
+            }, 1000);
+        }
+
+        let lastRenderedQuestion = -1;
+        
+        function renderQuiz() {
+            if (State.isLocked) {
+                renderLockedScreen();
+                return;
+            }
+            
+            const quiz = State.currentQuiz;
+            if (!quiz || !quiz.questions || quiz.questions.length === 0) {
+                alert('Quiz has no questions');
+                goHome();
+                return;
+            }
+            
+            const actualQuestionIndex = State.questionOrder[State.currentQuestionIndex];
+            const question = quiz.questions[actualQuestionIndex];
+            const progress = ((State.currentQuestionIndex + 1) / quiz.questions.length) * 100;
+            
+            const isNewQuestion = lastRenderedQuestion !== State.currentQuestionIndex;
+            if (isNewQuestion) {
+                if (State.questionTimer) clearInterval(State.questionTimer);
+                State.timeLeft = question.timeLimit || 60;
+                lastRenderedQuestion = State.currentQuestionIndex;
+            }
+            
+            document.getElementById('app').innerHTML = `
+                <div class="min-h-screen bg-gray-900 text-white">
+                    <!-- Header -->
+                    <div class="bg-gray-800 border-b border-gray-700">
+                        <div class="max-w-3xl mx-auto px-4 py-3">
+                            <div class="flex items-center justify-between mb-2">
+                                <div class="text-sm text-gray-400">
+                                    Question ${State.currentQuestionIndex + 1} of ${quiz.questions.length}
+                                </div>
+                                <div id="timer" class="px-4 py-2 bg-blue-600 rounded-lg font-mono text-lg font-bold">
+                                    ${formatTime(State.timeLeft)}
+                                </div>
+                            </div>
+                            <div class="h-2 bg-gray-700 rounded-full overflow-hidden">
+                                <div class="h-full bg-gradient-to-r from-blue-500 to-purple-500 transition-all duration-300" style="width: ${progress}%"></div>
+                            </div>
+                        </div>
+                    </div>
+                    
+                    <!-- Question -->
+                    <div class="max-w-3xl mx-auto px-4 py-8">
+                        <div class="bg-gray-800 rounded-2xl p-6 mb-6">
+                            <div class="flex items-center gap-2 mb-4">
+                                <span class="px-3 py-1 bg-gray-700 rounded-full text-sm text-gray-300">${getQuestionTypeLabel(question.type)}</span>
+                                <span class="text-xs text-gray-500 font-mono bg-gray-700 px-2 py-1 rounded">ID: ${question.id}</span>
+                            </div>
+                            <h2 class="text-xl font-semibold leading-relaxed">${question.text || 'Question text not provided'}</h2>
+                        </div>
+                        
+                        <div id="answerArea" class="mb-8">
+                            ${renderAnswerInput(question)}
+                        </div>
+                        
+                        <div class="flex justify-between">
+                            ${State.currentQuestionIndex > 0 ? `
+                                <button onclick="previousQuestion()" class="px-6 py-3 bg-gray-700 hover:bg-gray-600 rounded-xl font-medium transition-colors">
+                                    ← Previous
+                                </button>
+                            ` : '<div></div>'}
+                            
+                            ${State.currentQuestionIndex < quiz.questions.length - 1 ? `
+                                <button onclick="nextQuestion()" class="px-6 py-3 bg-blue-600 hover:bg-blue-700 rounded-xl font-medium transition-colors">
+                                    Next →
+                                </button>
+                            ` : `
+                                <button onclick="submitQuiz()" class="px-8 py-3 bg-green-600 hover:bg-green-700 rounded-xl font-semibold transition-colors">
+                                    Submit Quiz ✓
+                                </button>
+                            `}
+                        </div>
+                    </div>
+                    
+                    <!-- Security Warning -->
+                    <div class="fixed bottom-4 left-4 right-4 max-w-md mx-auto">
+                        <div class="bg-red-900/80 backdrop-blur border border-red-700 rounded-xl p-3 text-center text-sm">
+                            <span class="text-red-300">🔒 Session monitored - Do not leave this page</span>
+                        </div>
+                    </div>
+                </div>
+            `;
+            
+            if (isNewQuestion) {
+                startQuestionTimer();
+            }
+        }
+
+        function getQuestionTypeLabel(type) {
+            const labels = {
+                mcq: '📝 Multiple Choice',
+                truefalse: '✅ True/False',
+                blank: '📝 Fill in the Blank',
+                short: '✍️ Short Answer',
+                matching: '🔗 Matching'
+            };
+            return labels[type] || type;
+        }
+
+        function renderAnswerInput(question) {
+            const currentAnswer = State.answers[question.id];
+            
+            switch(question.type) {
+                case 'mcq':
+                    return `
+                        <div class="space-y-3">
+                            ${question.options.map((opt, idx) => `
+                                <button onclick="selectAnswer('${question.id}', '${idx}')" 
+                                    class="w-full p-4 text-left rounded-xl border-2 transition-all ${currentAnswer === idx.toString() ? 'border-blue-500 bg-blue-500/20' : 'border-gray-700 hover:border-gray-500 bg-gray-800'}">
+                                    <span class="inline-flex items-center justify-center w-8 h-8 rounded-full ${currentAnswer === idx.toString() ? 'bg-blue-500' : 'bg-gray-700'} mr-3 font-medium">
+                                        ${String.fromCharCode(65 + idx)}
+                                    </span>
+                                    ${opt || `Option ${idx + 1}`}
+                                </button>
+                            `).join('')}
+                        </div>
+                    `;
+                    
+                case 'truefalse':
+                    return `
+                        <div class="grid grid-cols-2 gap-4">
+                            <button onclick="selectTrueFalse('${question.id}', 'true')"
+                                class="p-6 rounded-xl border-2 transition-all ${currentAnswer === 'true' ? 'border-green-500 bg-green-500/20' : 'border-gray-700 hover:border-gray-500 bg-gray-800'}">
+                                <div class="text-4xl mb-2">✓</div>
+                                <div class="font-semibold">True</div>
+                            </button>
+                            <button onclick="selectTrueFalse('${question.id}', 'false')"
+                                class="p-6 rounded-xl border-2 transition-all ${currentAnswer === 'false' ? 'border-red-500 bg-red-500/20' : 'border-gray-700 hover:border-gray-500 bg-gray-800'}">
+                                <div class="text-4xl mb-2">✗</div>
+                                <div class="font-semibold">False</div>
+                            </button>
+                        </div>
+                    `;
+                    
+                case 'blank':
+                    return `
+                        <div class="bg-gray-800 rounded-xl p-6">
+                            <label class="block text-sm text-gray-400 mb-2">Fill in the blank:</label>
+                            <input type="text" id="blankInput" value="${currentAnswer || ''}" 
+                                oninput="selectAnswer('${question.id}', this.value)"
+                                class="w-full px-4 py-3 bg-gray-700 border border-gray-600 rounded-xl text-white text-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
+                                placeholder="Type your answer here...">
+                        </div>
+                    `;
+                    
+                case 'short':
+                    return `
+                        <div class="bg-gray-800 rounded-xl p-6">
+                            <label class="block text-sm text-gray-400 mb-2">Your answer:</label>
+                            <textarea id="shortInput" oninput="selectAnswer('${question.id}', this.value)"
+                                class="w-full px-4 py-3 bg-gray-700 border border-gray-600 rounded-xl text-white focus:ring-2 focus:ring-blue-500 focus:border-blue-500 resize-none"
+                                rows="4" placeholder="Type your answer here...">${currentAnswer || ''}</textarea>
+                        </div>
+                    `;
+                    
+                case 'matching':
+                    const connections = State.answers[question.id] || [];
+                    
+                    // Initialize shuffled right side if not already done
+                    if (!State.matchingState.shuffledRight || State.matchingState.shuffledRight.questionId !== question.id) {
+                        const rightIndices = question.pairs.map((_, i) => i);
+                        // Fisher-Yates shuffle
+                        for (let i = rightIndices.length - 1; i > 0; i--) {
+                            const j = Math.floor(Math.random() * (i + 1));
+                            [rightIndices[i], rightIndices[j]] = [rightIndices[j], rightIndices[i]];
+                        }
+                        State.matchingState.shuffledRight = { questionId: question.id, indices: rightIndices };
+                    }
+                    
+                    const shuffledRightIndices = State.matchingState.shuffledRight.indices;
+                    
+                    return `
+                        <div class="bg-gray-800 rounded-xl p-6">
+                            <p class="text-sm text-gray-400 mb-4">Click an item on the left, then click its match on the right</p>
+                            <div class="grid grid-cols-2 gap-8">
+                                <div class="space-y-3">
+                                    ${question.pairs.map((pair, idx) => {
+                                        const isConnected = connections.some(c => c.left === idx);
+                                        const isSelected = State.matchingState.selected === idx;
+                                        return `
+                                            <button onclick="selectMatchingLeft(${idx})"
+                                                class="w-full p-3 text-left rounded-lg border-2 transition-all ${isSelected ? 'border-blue-500 bg-blue-500/20' : isConnected ? 'border-green-500 bg-green-500/10' : 'border-gray-600 hover:border-gray-500'}">
+                                                ${pair.left || `Item ${idx + 1}`}
+                                            </button>
+                                        `;
+                                    }).join('')}
+                                </div>
+                                <div class="space-y-3">
+                                    ${shuffledRightIndices.map(originalIdx => {
+                                        const pair = question.pairs[originalIdx];
+                                        const isConnected = connections.some(c => c.right === originalIdx);
+                                        return `
+                                            <button onclick="selectMatchingRight(${originalIdx})"
+                                                class="w-full p-3 text-left rounded-lg border-2 transition-all ${isConnected ? 'border-green-500 bg-green-500/10' : 'border-gray-600 hover:border-gray-500'}">
+                                                ${pair.right || `Match ${originalIdx + 1}`}
+                                            </button>
+                                        `;
+                                    }).join('')}
+                                </div>
+                            </div>
+                            ${connections.length > 0 ? `
+                                <button onclick="clearMatching('${question.id}')" class="mt-4 text-sm text-red-400 hover:text-red-300">
+                                    Clear all matches
+                                </button>
+                            ` : ''}
+                        </div>
+                    `;
+            }
+        }
+
+        function selectAnswer(questionId, value) {
+            State.answers[questionId] = value;
+            
+            if (DB.sessions[State.currentSession.id]) {
+                DB.sessions[State.currentSession.id].answers = State.answers;
+                DB.saveSessions();
+            }
+            
+            // Update UI for MCQ
+            const answerArea = document.getElementById('answerArea');
+            if (answerArea) {
+                const actualQuestionIndex = State.questionOrder[State.currentQuestionIndex];
+                const question = State.currentQuiz.questions[actualQuestionIndex];
+                if (question.type === 'mcq') {
+                    answerArea.innerHTML = renderAnswerInput(question);
+                }
+            }
+        }
+
+        function selectTrueFalse(questionId, value) {
+            State.answers[questionId] = value;
+            
+            if (DB.sessions[State.currentSession.id]) {
+                DB.sessions[State.currentSession.id].answers = State.answers;
+                DB.saveSessions();
+            }
+            
+            // Update UI
+            const answerArea = document.getElementById('answerArea');
+            if (answerArea) {
+                const actualQuestionIndex = State.questionOrder[State.currentQuestionIndex];
+                const question = State.currentQuiz.questions[actualQuestionIndex];
+                answerArea.innerHTML = renderAnswerInput(question);
+            }
+        }
+
+        function selectMatchingLeft(idx) {
+            State.matchingState.selected = idx;
+            updateMatchingUI();
+        }
+
+        function selectMatchingRight(idx) {
+            if (State.matchingState.selected === null) return;
+            
+            const actualQuestionIndex = State.questionOrder[State.currentQuestionIndex];
+            const question = State.currentQuiz.questions[actualQuestionIndex];
+            let connections = State.answers[question.id] || [];
+            
+            connections = connections.filter(c => c.left !== State.matchingState.selected && c.right !== idx);
+            connections.push({ left: State.matchingState.selected, right: idx });
+            
+            State.answers[question.id] = connections;
+            State.matchingState.selected = null;
+            
+            if (DB.sessions[State.currentSession.id]) {
+                DB.sessions[State.currentSession.id].answers = State.answers;
+                DB.saveSessions();
+            }
+            
+            updateMatchingUI();
+        }
+
+        function clearMatching(questionId) {
+            State.answers[questionId] = [];
+            State.matchingState.selected = null;
+            updateMatchingUI();
+        }
+        
+        function updateMatchingUI() {
+            const answerArea = document.getElementById('answerArea');
+            if (answerArea) {
+                const actualQuestionIndex = State.questionOrder[State.currentQuestionIndex];
+                const question = State.currentQuiz.questions[actualQuestionIndex];
+                answerArea.innerHTML = renderAnswerInput(question);
+            }
+        }
+
+        function startQuestionTimer() {
+            const timerEl = document.getElementById('timer');
+            
+            State.questionTimer = setInterval(() => {
+                State.timeLeft--;
+                
+                if (timerEl) {
+                    timerEl.textContent = formatTime(State.timeLeft);
+                    
+                    if (State.timeLeft <= 10) {
+                        timerEl.classList.add('timer-warning');
+                    }
+                }
+                
+                if (State.timeLeft <= 0) {
+                    clearInterval(State.questionTimer);
+                    if (State.currentQuestionIndex < State.currentQuiz.questions.length - 1) {
+                        nextQuestion();
+                    } else {
+                        submitQuiz();
+                    }
+                }
+            }, 1000);
+        }
+
+        function previousQuestion() {
+            if (State.currentQuestionIndex > 0) {
+                clearInterval(State.questionTimer);
+                State.currentQuestionIndex--;
+                State.matchingState = { selected: null, connections: [] };
+                renderQuiz();
+            }
+        }
+
+        function nextQuestion() {
+            if (State.currentQuestionIndex < State.currentQuiz.questions.length - 1) {
+                clearInterval(State.questionTimer);
+                State.currentQuestionIndex++;
+                State.matchingState = { selected: null, connections: [] };
+                renderQuiz();
+            }
+        }
+
+        function submitQuiz() {
+            clearInterval(State.questionTimer);
+            AntiCheat.stop();
+            
+            const session = DB.sessions[State.currentSession.id];
+            if (session) {
+                session.state = 'completed';
+                session.submitTime = new Date().toISOString();
+                session.answers = State.answers;
+                DB.saveSessions();
+                
+                const fingerprint = getDeviceFingerprint();
+                localStorage.setItem('quiz_session_' + fingerprint, JSON.stringify(session));
+            }
+            
+            State.currentSession.state = 'completed';
+            renderCompletedScreen();
+        }
+
+        function renderLockedScreen() {
+            const session = State.currentSession;
+            const lockDuration = session ? getLockDuration(session.lockedAt) : 0;
+            
+            // Find pending appeal for current lock (most recent)
+            const pendingAppeal = Object.values(DB.appeals)
+                .filter(a => a.sessionId === session?.id && a.status === 'pending')
+                .sort((a, b) => new Date(b.submittedAt) - new Date(a.submittedAt))[0];
+            
+            // Check if there's an approved appeal
+            const approvedAppeal = Object.values(DB.appeals)
+                .filter(a => a.sessionId === session?.id && a.status === 'approved')
+                .sort((a, b) => new Date(b.reviewedAt) - new Date(a.reviewedAt))[0];
+            
+            const canResume = session?.state === 'resumed' || session?.appealApproved;
+            
+            if (State.lockDurationTimer) clearInterval(State.lockDurationTimer);
+            
+            document.getElementById('app').innerHTML = `
+                <div class="min-h-screen flex items-center justify-center bg-gradient-to-br from-red-900 to-red-700 p-4">
+                    <div class="text-center p-8 max-w-md w-full">
+                        <div class="w-24 h-24 bg-red-500 rounded-full flex items-center justify-center mx-auto mb-6 pulse-red">
+                            <svg class="w-12 h-12 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"/>
+                            </svg>
+                        </div>
+                        <h1 class="text-3xl font-bold text-white mb-4">Session Locked</h1>
+                        <p class="text-red-200 text-lg mb-2">
+                            Your quiz session has been locked due to a security violation.
+                        </p>
+                        <p class="text-red-300 text-sm mb-4">
+                            Lock count: ${session?.lockCount || 1}
+                        </p>
+                        
+                        <div class="bg-red-800/50 rounded-xl p-4 mb-6">
+                            <p class="text-sm text-red-300 mb-2">Time locked:</p>
+                            <p id="lockDuration" class="text-3xl font-mono font-bold text-white">${formatDuration(lockDuration)}</p>
+                        </div>
+                        
+                        ${canResume ? `
+                            <div class="bg-green-900/50 rounded-xl p-4 mb-4">
+                                <p class="text-green-200 text-sm mb-3">
+                                    <strong>✓ Appeal Approved!</strong> You can now resume your quiz.
+                                </p>
+                                <button onclick="resumeQuiz()" class="w-full py-3 bg-green-600 text-white rounded-lg hover:bg-green-700 font-semibold">
+                                    Resume Quiz →
+                                </button>
+                            </div>
+                        ` : pendingAppeal ? `
+                            <div class="bg-yellow-900/50 rounded-xl p-4 mb-4">
+                                <p class="text-yellow-200 text-sm">
+                                    <strong>Appeal Pending</strong>
+                                </p>
+                                <p class="text-yellow-300 text-xs mt-2">Waiting for teacher review...</p>
+                                <p class="text-yellow-400 text-xs mt-1">Submitted: ${new Date(pendingAppeal.submittedAt).toLocaleString()}</p>
+                            </div>
+                        ` : `
+                            <div class="bg-orange-900/50 rounded-xl p-4 mb-4">
+                                <p class="text-orange-200 text-sm mb-3">
+                                    If this was an accident or technical issue, you can submit a new appeal.
+                                </p>
+                                <button onclick="showAppealForm()" class="w-full py-3 bg-orange-600 text-white rounded-lg hover:bg-orange-700 font-semibold">
+                                    Submit New Appeal
+                                </button>
+                            </div>
+                        `}
+                        
+                        <div class="bg-red-800/50 rounded-xl p-4 text-left text-red-200 text-sm mb-6">
+                            <p class="font-semibold mb-2">Possible reasons:</p>
+                            <ul class="list-disc list-inside space-y-1">
+                                <li>Switching to another tab or window</li>
+                                <li>Minimizing the browser</li>
+                                <li>Opening another application</li>
+                            </ul>
+                        </div>
+                        
+                        <button onclick="goHome()" class="text-red-300 hover:text-white text-sm mt-4">
+                            ← Back to Home
+                        </button>
+                    </div>
+                </div>
+                
+                <!-- Appeal Form Modal -->
+                <div id="appealModal" class="hidden fixed inset-0 bg-black/70 flex items-center justify-center z-50 p-4">
+                    <div class="bg-white rounded-2xl p-6 max-w-md w-full">
+                        <h3 class="text-xl font-bold text-gray-800 mb-4">Submit New Appeal</h3>
+                        <p class="text-gray-600 text-sm mb-4">
+                            Explain why your session was locked and why you should be allowed to continue.
+                        </p>
+                        <textarea id="appealReason" rows="4" 
+                            class="w-full px-4 py-3 border rounded-xl focus:ring-2 focus:ring-orange-500 focus:border-orange-500 resize-none"
+                            placeholder="e.g., I accidentally received a phone call and the app switched..."></textarea>
+                        <div class="flex gap-3 mt-4">
+                            <button onclick="closeAppealForm()" class="flex-1 py-3 bg-gray-200 text-gray-700 rounded-lg hover:bg-gray-300 font-medium">
+                                Cancel
+                            </button>
+                            <button onclick="submitAppeal()" class="flex-1 py-3 bg-orange-600 text-white rounded-lg hover:bg-orange-700 font-medium">
+                                Submit Appeal
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            `;
+            
+            State.lockDurationTimer = setInterval(() => {
+                const el = document.getElementById('lockDuration');
+                if (el && session) {
+                    const duration = getLockDuration(session.lockedAt);
+                    el.textContent = formatDuration(duration);
+                }
+                
+                // Check for appeal approval
+                const dbSession = DB.sessions[session.id];
+                if (dbSession && (dbSession.state === 'resumed' || dbSession.appealApproved)) {
+                    State.currentSession = dbSession;
+                    const fingerprint = getDeviceFingerprint();
+                    localStorage.setItem('quiz_session_' + fingerprint, JSON.stringify(dbSession));
+                    renderLockedScreen();
+                }
+            }, 1000);
+        }
+
+        function showAppealForm() {
+            document.getElementById('appealModal').classList.remove('hidden');
+        }
+
+        function closeAppealForm() {
+            document.getElementById('appealModal').classList.add('hidden');
+        }
+
+        function submitAppeal() {
+            const reason = document.getElementById('appealReason').value.trim();
+            if (!reason) {
+                alert('Please provide a reason for your appeal.');
+                return;
+            }
+            
+            const appeal = {
+                id: generateId(),
+                sessionId: State.currentSession.id,
+                lockNumber: State.currentSession.lockCount || 1,
+                reason: reason,
+                status: 'pending',
+                submittedAt: new Date().toISOString()
+            };
+            
+            DB.appeals[appeal.id] = appeal;
+            DB.saveAppeals();
+            
+            closeAppealForm();
+            renderLockedScreen();
+        }
+
+        function resumeQuiz() {
+            const session = State.currentSession;
+            const quiz = State.currentQuiz;
+            
+            if (!session || !quiz) return;
+            
+            session.state = 'active';
+            session.appealApproved = false;
+            DB.sessions[session.id] = session;
+            DB.saveSessions();
+            
+            const fingerprint = getDeviceFingerprint();
+            localStorage.setItem('quiz_session_' + fingerprint, JSON.stringify(session));
+            
+            State.currentQuestionIndex = session.lockedQuestionIndex || 0;
+            State.answers = session.answers || {};
+            State.questionOrder = session.questionOrder || quiz.questions.map((_, i) => i);
+            State.isLocked = false;
+            State.matchingState = { selected: null, connections: [] };
+            
+            if (State.lockDurationTimer) {
+                clearInterval(State.lockDurationTimer);
+            }
+            
+            AntiCheat.start(session.id);
+            
+            State.currentScreen = 'quiz';
+            renderQuiz();
+        }
+
+        function renderCompletedScreen() {
+            const score = calculateScore(State.currentQuiz, State.answers);
+            
+            if (State.lockDurationTimer) clearInterval(State.lockDurationTimer);
+            if (State.waitingRoomTimer) clearInterval(State.waitingRoomTimer);
+            
+            document.getElementById('app').innerHTML = `
+                <div class="min-h-screen flex items-center justify-center bg-gradient-to-br from-green-600 to-teal-700">
+                    <div class="text-center p-8 max-w-md">
+                        <div class="w-24 h-24 bg-white rounded-full flex items-center justify-center mx-auto mb-6">
+                            <svg class="w-12 h-12 text-green-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"/>
+                            </svg>
+                        </div>
+                        <h1 class="text-3xl font-bold text-white mb-4">Quiz Submitted!</h1>
+                        <p class="text-green-100 text-lg mb-6">
+                            Your responses have been recorded successfully.
+                        </p>
+                        
+                        <div class="bg-white/20 backdrop-blur rounded-xl p-6 mb-6">
+                            <div class="text-6xl font-bold text-white mb-2">${score.percentage}%</div>
+                            <div class="text-green-100">${score.correct} out of ${score.total} auto-graded questions correct</div>
+                        </div>
+                        
+                        <p class="text-green-200 text-sm">
+                            Short answer questions will be manually graded by your instructor.
+                        </p>
+                        
+                        <button onclick="goHome()" class="mt-8 px-6 py-3 bg-white text-green-700 rounded-xl font-semibold hover:bg-green-50 transition-colors">
+                            Return Home
+                        </button>
+                    </div>
+                </div>
+            `;
+        }
+
+        // ============ NAVIGATION FUNCTIONS ============
+        function goHome() {
+            State.currentScreen = 'home';
+            State.isLocked = false;
+            lastRenderedQuestion = -1;
+            if (State.questionTimer) clearInterval(State.questionTimer);
+            if (State.lockDurationTimer) clearInterval(State.lockDurationTimer);
+            if (State.waitingRoomTimer) clearInterval(State.waitingRoomTimer);
+            AntiCheat.stop();
+            render();
+        }
+
+        function goToTeacher() {
+            State.mode = 'teacher';
+            State.currentScreen = 'teacher-dashboard';
+            if (State.lockDurationTimer) clearInterval(State.lockDurationTimer);
+            if (State.waitingRoomTimer) clearInterval(State.waitingRoomTimer);
+            render();
+        }
+
+        function goToStudent() {
+            State.mode = 'student';
+            State.currentScreen = 'student-entry';
+            if (State.lockDurationTimer) clearInterval(State.lockDurationTimer);
+            if (State.waitingRoomTimer) clearInterval(State.waitingRoomTimer);
+            render();
+        }
+
+        function goToCreateQuiz() {
+            State.currentScreen = 'create-quiz';
+            quizQuestions.length = 0;
+            render();
+        }
+
+        function viewResults(quizId) {
+            State.currentQuiz = quizId;
+            State.currentScreen = 'view-results';
+            render();
+        }
+
+        function showQRCode(quizId) {
+            const quiz = DB.quizzes[quizId];
+            const modal = document.getElementById('qrModal');
+            const canvas = document.getElementById('qrCanvas');
+            const codeEl = document.getElementById('qrQuizCode');
+            
+            canvas.innerHTML = '';
+            codeEl.textContent = quiz.code;
+            
+            const url = window.location.href.split('?')[0] + '?code=' + quiz.code;
+            
+            QRCode.toCanvas(document.createElement('canvas'), url, { width: 200 }, (err, canvasEl) => {
+                if (!err) canvas.appendChild(canvasEl);
+            });
+            
+            modal.classList.remove('hidden');
+        }
+
+        function closeQRModal() {
+            document.getElementById('qrModal').classList.add('hidden');
+        }
+
+        function deleteQuiz(quizId) {
+            if (confirm('Are you sure you want to delete this quiz? This cannot be undone.')) {
+                delete DB.quizzes[quizId];
+                DB.saveQuizzes();
+                
+                Object.keys(DB.sessions).forEach(key => {
+                    if (DB.sessions[key].quizId === quizId) {
+                        delete DB.sessions[key];
+                    }
+                });
+                DB.saveSessions();
+                
+                render();
+            }
+        }
+
+        function viewAnswers(sessionId) {
+            const session = DB.sessions[sessionId];
+            const quiz = DB.quizzes[session.quizId];
+            
+            const content = document.getElementById('answersContent');
+            content.innerHTML = `
+                <div class="p-6">
+                    <div class="flex items-center justify-between mb-6">
+                        <div>
+                            <h3 class="text-xl font-bold">${session.studentName}'s Answers</h3>
+                            <p class="text-sm text-gray-500">ID: ${session.studentId || 'N/A'}</p>
+                        </div>
+                        <button onclick="document.getElementById('answersModal').classList.add('hidden')" class="p-2 hover:bg-gray-100 rounded-lg">
+                            <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/>
+                            </svg>
+                        </button>
+                    </div>
+                    
+                    <div class="space-y-4">
+                        ${quiz.questions.map((q, idx) => {
+                            const answer = session.answers[q.id];
+                            let isCorrect = false;
+                            let displayAnswer = answer || 'No answer';
+                            
+                            if (q.type === 'mcq') {
+                                isCorrect = answer === q.correctAnswer;
+                                displayAnswer = answer !== undefined ? q.options[parseInt(answer)] : 'No answer';
+                            } else if (q.type === 'truefalse') {
+                                isCorrect = answer === q.correctAnswer;
+                                displayAnswer = answer ? answer.charAt(0).toUpperCase() + answer.slice(1) : 'No answer';
+                            } else if (q.type === 'blank') {
+                                isCorrect = (answer || '').toLowerCase().trim() === q.correctAnswer.toLowerCase().trim();
+                            } else if (q.type === 'matching') {
+                                const matches = answer || [];
+                                displayAnswer = matches.map(m => `${q.pairs[m.left]?.left} → ${q.pairs[m.right]?.right}`).join(', ') || 'No matches';
+                            }
+                            
+                            return `
+                                <div class="border rounded-lg p-4 ${q.type === 'short' ? 'bg-yellow-50 border-yellow-200' : isCorrect ? 'bg-green-50 border-green-200' : 'bg-red-50 border-red-200'}">
+                                    <div class="flex items-start justify-between">
+                                        <div class="flex-1">
+                                            <p class="font-medium text-gray-800 mb-1">Q${idx + 1}: ${q.text}</p>
+                                            <p class="text-xs text-gray-500 mb-2 font-mono">ID: ${q.id}</p>
+                                            <p class="text-sm ${q.type === 'short' ? 'text-yellow-700' : isCorrect ? 'text-green-700' : 'text-red-700'}">
+                                                <strong>Answer:</strong> ${displayAnswer}
+                                            </p>
+                                            ${q.type !== 'short' && q.type !== 'matching' && !isCorrect ? `
+                                                <p class="text-sm text-gray-500 mt-1">
+                                                    <strong>Correct:</strong> ${q.type === 'mcq' ? q.options[parseInt(q.correctAnswer)] : q.correctAnswer}
+                                                </p>
+                                            ` : ''}
+                                        </div>
+                                        <span class="px-2 py-1 rounded text-xs font-medium ${q.type === 'short' ? 'bg-yellow-200 text-yellow-800' : isCorrect ? 'bg-green-200 text-green-800' : 'bg-red-200 text-red-800'}">
+                                            ${q.type === 'short' ? 'Manual' : isCorrect ? 'Correct' : 'Wrong'}
+                                        </span>
+                                    </div>
+                                </div>
+                            `;
+                        }).join('')}
+                    </div>
+                </div>
+            `;
+            
+            document.getElementById('answersModal').classList.remove('hidden');
+        }
+
+        function exportCSV(quizId) {
+            const quiz = DB.quizzes[quizId];
+            const sessions = Object.values(DB.sessions).filter(s => s.quizId === quizId);
+            
+            let csv = 'Student Name,Student ID,Status,Lock Count,Lock Duration,Score,Percentage,Submit Time\n';
+            
+            sessions.forEach(session => {
+                const score = calculateScore(quiz, session.answers || {});
+                const lockDuration = session.state === 'locked' ? formatDuration(getLockDuration(session.lockedAt)) : '';
+                
+                csv += `"${session.studentName}","${session.studentId || ''}","${session.state}","${session.lockCount || 0}","${lockDuration}","${score.correct}/${score.total}","${score.percentage}%","${session.submitTime || ''}"\n`;
+            });
+            
+            const blob = new Blob([csv], { type: 'text/csv' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `${quiz.title}_results.csv`;
+            a.click();
+            URL.revokeObjectURL(url);
+        }
+
+        // ============ INIT ============
+        const urlParams = new URLSearchParams(window.location.search);
+        const codeFromUrl = urlParams.get('code');
+        
+        if (codeFromUrl) {
+            State.currentScreen = 'student-entry';
+            render();
+            setTimeout(() => {
+                const codeInput = document.getElementById('quizCode');
+                if (codeInput) codeInput.value = codeFromUrl.toUpperCase();
+            }, 100);
+        } else {
+            render();
+        }
+    </script>
+</body>
+</html>
